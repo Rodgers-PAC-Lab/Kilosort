@@ -1,4 +1,5 @@
 import os
+import gc
 import logging
 import warnings
 logger = logging.getLogger(__name__)
@@ -72,15 +73,21 @@ def extract_wPCA_wTEMP(ops, bfile, nt=61, twav_min=20, Th_single_ch=6, nskip=25,
     wPCA = torch.from_numpy(model.components_).to(device).float()
 
     with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="")
-        # Prevents memory leak for KMeans when using MKL on Windows
         msg = 'KMeans is known to have a memory leak on Windows with MKL'
-        nthread = os.environ.get('OMP_NUM_THREADS', msg)
-        os.environ['OMP_NUM_THREADS'] = '7'
+        warnings.filterwarnings("ignore", message=msg)
+        # Prevents memory leak for KMeans when using MKL on Windows
+        nthread = os.environ.get('OMP_NUM_THREADS')
+        new_nthread = 7
+        if nthread is not None:
+            new_nthread = min(int(nthread), new_nthread)
+        os.environ['OMP_NUM_THREADS'] = str(new_nthread)
         model = KMeans(n_clusters=ops['settings']['n_templates'], n_init = 10).fit(clips)
         wTEMP = torch.from_numpy(model.cluster_centers_).to(device).float()
         wTEMP = wTEMP / (wTEMP**2).sum(1).unsqueeze(1)**.5
-        os.environ['OMP_NUM_THREADS'] = nthread
+        if nthread is not None:
+            os.environ['OMP_NUM_THREADS'] = nthread
+        else:
+            os.environ.pop('OMP_NUM_THREADS')
 
     return wPCA, wTEMP
 
@@ -113,7 +120,7 @@ def template_centers(ops):
         yc_i = yc[shank_idx == i]
         xmin, xmax, ymin, ymax = xc_i.min(), xc_i.max(), yc_i.min(), yc_i.max()
 
-        yup = np.concatenate([yup, np.arange(ymin, ymax+.00001, dmin/2)])
+        yup = np.concatenate([yup, np.arange(ymin, ymax+.01, dmin/2)])
         nx = np.round((xmax - xmin) / (dminx/2)) + 1
         xup = np.concatenate([xup, np.linspace(xmin, xmax, int(nx))])
 
@@ -190,9 +197,10 @@ def yweighted(yc, iC, adist, xy, device=torch.device('cuda')):
     return yct
 
 def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
-        clear_cache=False):        
+        clear_cache=False, verbose=False):        
     sig = ops['settings']['min_template_size']
-    nsizes = ops['settings']['template_sizes'] 
+    nsizes = ops['settings']['template_sizes']
+    nb = ops['Nbatches']
 
     if ops['settings']['templates_from_data']:
         logger.info('Re-computing universal templates from data.')
@@ -248,7 +256,7 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
     try:
         for ibatch in prog:
             if ibatch % log_skip == 0:
-                log_performance(logger, 'debug', f'Batch {ibatch}')
+                log_performance(logger, 'debug', f'Batch {ibatch} of {nb-1} ({100*(ibatch/nb):.1f}%)')
 
             X = bfile.padded_batch_to_torch(ibatch, ops)
             xy, imax, amp, adist = template_match(X, ops, iC, iC2, weigh, device=device)
@@ -263,7 +271,8 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
             xfeat = xsub @ ops['wPCA'].T
             tF[k:k+nsp] = xfeat.transpose(0,1).cpu().numpy()
 
-            st[k:k+nsp,0] = ((xy[:,1].cpu().numpy()-nt)/ops['fs'] + ibatch * (ops['batch_size']/ops['fs']))
+            t_shift = ibatch * bfile.batch_downsampling * (ops['batch_size']/ops['fs'])
+            st[k:k+nsp,0] = ((xy[:,1].cpu().numpy()-nt)/ops['fs'] + t_shift)
             st[k:k+nsp,1] = yct.cpu().numpy()
             st[k:k+nsp,2] = amp.cpu().numpy()
             st[k:k+nsp,3] = imax.cpu().numpy()
@@ -271,7 +280,10 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
             st[k:k+nsp,5] = xy[:,0].cpu().numpy()
 
             k = k + nsp
-            
+            if clear_cache:
+                gc.collect()
+                torch.cuda.empty_cache()
+
             if progress_bar is not None:
                 progress_bar.emit(int((ibatch+1) / bfile.n_batches * 100))
     except:
@@ -285,7 +297,7 @@ def run(ops, bfile, device=torch.device('cuda'), progress_bar=None,
             pass
         raise
             
-    log_performance(logger, 'debug', f'Batch {ibatch}')
+    log_performance(logger, 'debug', f'Batch {ibatch} of {nb-1} ({100*(ibatch/nb):.1f}%)')
 
     st = st[:k]
     tF = tF[:k]
